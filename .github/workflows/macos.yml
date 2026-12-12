@@ -1,0 +1,157 @@
+name: macOS CI
+
+# push main：测试 + 构建 universal 包并更新预发布 "Latest build (main)"
+# push v* 标签：测试 + 构建 universal 包并发布正式 Release
+# PR：仅测试；workflow_dispatch：手动触发（不发布）
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/app/ui/package-lock.json
+
+      - name: 前端依赖与构建
+        working-directory: src/app/ui
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+
+      # platform 的 Keychain 用例依赖本机登录钥匙串，无头 CI 上不稳定，这里只跑 core 与 app
+      - name: Rust 测试（core + app）
+        working-directory: src
+        run: cargo test -p eversync-core -p eversync-app
+
+      - name: Rust 全量构建（含 platform）
+        working-directory: src
+        run: cargo build --workspace
+
+  bundle:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/app/ui/package-lock.json
+
+      - name: 前端依赖
+        working-directory: src/app/ui
+        run: npm ci
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+
+      - name: 构建 universal .app（未签名）
+        working-directory: src/app
+        run: ui/node_modules/.bin/tauri build --target universal-apple-darwin --bundles app
+
+      # dmg 阶段不用 tauri 内建打包：CI 无 Finder 自动化权限，按 docs/packaging.md 走 hdiutil
+      - name: 生成 dmg 与校验和
+        run: |
+          APP="src/target/universal-apple-darwin/release/bundle/macos/EverSync.app"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            SUFFIX="$GITHUB_REF_NAME"
+          else
+            SUFFIX="main-${GITHUB_SHA::7}"
+          fi
+          OUT="EverSync_${SUFFIX}_universal.dmg"
+          hdiutil create -volname EverSync -srcfolder "$APP" -ov -format UDZO "$OUT"
+          hdiutil verify "$OUT"
+          shasum -a 256 "$OUT" > SHA256SUMS.txt
+          lipo -archs "$APP/Contents/MacOS/EverSync"
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eversync-macos-universal
+          path: |
+            EverSync_*_universal.dmg
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+  release-tag:
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-14
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: eversync-macos-universal
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: EverSync ${{ github.ref_name }}
+          body: |
+            EverSync ${{ github.ref_name }}（备份台账 UI）universal 安装包，同时支持 Intel 与 Apple Silicon。
+
+            - 未签名、未公证：首次打开请在「系统设置 → 隐私与安全性」中允许，或右键 .app 选择「打开」。
+            - 构建：GitHub Actions（macOS 14 runner），`tauri build --target universal-apple-darwin`。
+            - 校验：下载后执行 `shasum -a 256 -c SHA256SUMS.txt`。
+          files: |
+            EverSync_*_universal.dmg
+            SHA256SUMS.txt
+          fail_on_unmatched_files: true
+
+  release-latest:
+    needs: bundle
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-14
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: eversync-macos-universal
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-main
+          name: Latest build (main)
+          prerelease: true
+          make_latest: "false"
+          body: |
+            来自 main 的最新构建（提交 ${{ github.sha }}），未签名、未公证。
+            版本化发布见 v* 标签产生的 Release。
+          files: |
+            EverSync_*_universal.dmg
+            SHA256SUMS.txt
+          fail_on_unmatched_files: true
