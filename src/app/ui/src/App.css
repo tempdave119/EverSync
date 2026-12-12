@@ -1,0 +1,570 @@
+/* EverSync 界面样式：macOS 系统观感，零外部依赖。
+   颜色全部用 CSS 变量，浅/深色跟随系统（prefers-color-scheme）。 */
+
+:root {
+  --bg: #f5f5f7;
+  --panel: #ffffff;
+  --panel-sub: #f0f0f2;
+  --text: #1d1d1f;
+  --muted: #6e6e73;
+  --line: #d9d9de;
+  --accent: #0071e3;
+  --accent-text: #ffffff;
+  --ok: #248a3d;
+  --ok-bg: #e6f4ea;
+  --warn: #b25000;
+  --warn-bg: #fff4e5;
+  --err: #c0362c;
+  --err-bg: #fdecea;
+  --focus: rgba(0, 113, 227, 0.35);
+  --radius: 10px;
+  --radius-sm: 7px;
+  font-synthesis: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1e;
+    --panel: #2c2c2e;
+    --panel-sub: #232325;
+    --text: #f5f5f7;
+    --muted: #98989d;
+    --line: #3a3a3c;
+    --accent: #0a84ff;
+    --accent-text: #ffffff;
+    --ok: #30d158;
+    --ok-bg: #16351f;
+    --warn: #ff9f0a;
+    --warn-bg: #3a2a0c;
+    --err: #ff453a;
+    --err-bg: #3d1a17;
+    --focus: rgba(10, 132, 255, 0.45);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue",
+    "PingFang SC", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+input,
+select,
+textarea,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+/* ---------- 布局 ---------- */
+
+.app {
+  max-width: 940px;
+  margin: 0 auto;
+  padding: 28px 24px 48px;
+}
+
+.topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.topbar h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.subtitle {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.empty {
+  text-align: center;
+  padding: 72px 0;
+}
+
+.empty p {
+  margin: 4px 0;
+  font-size: 15px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* ---------- 卡片 ---------- */
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.card-title h2 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.badges {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel-sub);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.badge.ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.badge.info {
+  background: rgba(10, 132, 255, 0.12);
+  color: var(--accent);
+}
+
+.badge.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.badge.err {
+  background: var(--err-bg);
+  color: var(--err);
+}
+
+.actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* ---------- 元信息 ---------- */
+
+.meta {
+  margin: 12px 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.meta > div {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+}
+
+.meta dt {
+  flex: 0 0 52px;
+  color: var(--muted);
+  font-size: 12px;
+  padding-top: 1px;
+}
+
+.meta dd {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+}
+
+/* ---------- 按钮 ---------- */
+
+.btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: var(--radius-sm);
+  padding: 5px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.12s ease;
+  white-space: nowrap;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--panel-sub);
+}
+
+.btn:active:not(:disabled) {
+  opacity: 0.75;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.btn.primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: var(--accent);
+}
+
+.btn.sm {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.btn.danger {
+  color: var(--err);
+}
+
+/* ---------- 开关（checkbox 样式统一） ---------- */
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.switch input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+/* ---------- 表单 ---------- */
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field > label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.field .hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+input[type="text"],
+input[type="password"],
+select,
+textarea {
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+input[type="text"]:focus,
+input[type="password"]:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus);
+}
+
+textarea {
+  resize: vertical;
+  min-height: 64px;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.row input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 目的地类型：分段控件 */
+.segment {
+  display: inline-flex;
+  background: var(--panel-sub);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.segment label {
+  position: relative;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.segment label:has(input:checked) {
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.segment input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ---------- 内嵌面板（恢复 / 密钥 / 口令） ---------- */
+
+.panel {
+  margin-top: 14px;
+  padding: 14px 16px;
+  background: var(--panel-sub);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.panel h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.panel fieldset {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.panel legend {
+  padding: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.panel p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.panel .note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.panel .danger strong {
+  color: var(--err);
+}
+
+.panel-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ---------- 状态与消息 ---------- */
+
+.progress {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.progress p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.progress .mono {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress .result {
+  margin-top: 2px;
+  font-weight: 500;
+}
+
+.progress-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.bar {
+  flex: 1;
+  height: 6px;
+  background: var(--panel-sub);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.details {
+  margin-top: 6px;
+}
+
+.details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.details summary:hover {
+  color: var(--text);
+}
+
+.recent {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recent li {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.6;
+}
+
+.recent li::before {
+  content: "✓";
+  margin-right: 6px;
+  color: var(--ok);
+}
+
+/* 失败清单（FR-31）：与「最近完成」同构，但用错误色与 ! 标记区分 */
+.failed-list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.failed-list li {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--err);
+  overflow-wrap: anywhere;
+}
+
+.failed-list li::before {
+  content: "!";
+  margin-right: 6px;
+  font-weight: 600;
+}
+
+.banner {
+  margin: 0 0 16px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-size: 13px;
+}
+
+.locked-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.footer {
+  display: flex;
+  gap: 8px;
+  padding-top: 4px;
+}

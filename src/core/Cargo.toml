@@ -1,0 +1,28 @@
+[package]
+name = "eversync-core"
+description = "EverSync 核心引擎：分块、压缩、加密、凭据包裹与存储抽象（平台无关）"
+version.workspace = true
+edition.workspace = true
+license = "UNLICENSED"
+
+[dependencies]
+# 加密链路只用 rustcrypto 系（design.md §2 依赖审查约定）
+aes-gcm = "0.10"
+argon2 = "0.5"
+blake3 = "1"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+zstd = "0.13"
+
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+data-encoding = "2"
+thiserror = "1"
+# 扫描器排除规则的 glob 匹配（FR-09）：std 无此能力，手写模式匹配易错；glob 为生态标准实现，零传递依赖
+glob = "0.3"
+# 增量索引（FR-18，design §2 既定选型）：单文件嵌入式，bundled 免系统 sqlite 依赖、跨机器可编译
+rusqlite = { version = "0.32", features = ["bundled"] }
+aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+tokio = { version = "1", features = ["rt"] }

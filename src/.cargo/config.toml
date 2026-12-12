@@ -1,0 +1,5 @@
+# 统一 macOS 最低系统版本（design.md 打包章节）：
+# ring（Tauri 依赖链）的汇编对象按本机 SDK 默认版本（13.3）构建，与 Rust 默认
+# 链接目标（10.12）不一致会产生链接器警告；统一为 13.0，产品最低支持 macOS 13。
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"

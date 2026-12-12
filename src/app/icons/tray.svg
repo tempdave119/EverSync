@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 菜单栏模板图标（矢量源）：纯黑剪影 + 透明背景，无底座。
+       macOS 模板模式会按菜单栏明暗自动反色，无需两套颜色。 -->
+  <g transform="translate(512 512) scale(1.6) translate(-512 -512)">
+    <g stroke="#000000" stroke-width="54" fill="none" stroke-linecap="butt">
+      <path d="M 346.6 451.8 A 176 176 0 0 1 664.4 424"/>
+      <path d="M 677.4 572.2 A 176 176 0 0 1 359.6 600"/>
+    </g>
+    <path d="M 707 498 L 612 443 L 707 388 Z" fill="#000000"/>
+    <path d="M 317 526 L 412 581 L 312 636 Z" fill="#000000"/>
+  </g>
+</svg>

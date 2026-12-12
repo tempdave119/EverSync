@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- EverSync 应用图标（矢量源）：圆角底 + 双向同步箭头（弧段 + 切向三角箭头）。
+       派生：bash make-icons.sh（qlmanage 渲染 → sips 多尺寸 → iconutil 打包 icns）。 -->
+  <rect x="64" y="64" width="896" height="896" rx="210" fill="#3B4CA8"/>
+  <!-- 上弧：θ 200° → 330°（左中 → 右上），圆心 (512,512) 半径 176 -->
+  <path d="M 346.6 451.8 A 176 176 0 0 1 664.4 424" stroke="#FFFFFF" stroke-width="54"
+        fill="none" stroke-linecap="butt"/>
+  <!-- 右上箭头：切向 (0.5, 0.866)，底边压进弧端 10px 消除接缝 -->
+  <path d="M 707 498 L 612 443 L 707 388 Z" fill="#FFFFFF"/>
+  <!-- 下弧：θ 20° → 150°（右中 → 左下） -->
+  <path d="M 677.4 572.2 A 176 176 0 0 1 359.6 600" stroke="#FFFFFF" stroke-width="54"
+        fill="none" stroke-linecap="butt"/>
+  <!-- 左下箭头：切向 (-0.5, -0.866)，底边压进弧端 10px 消除接缝 -->
+  <path d="M 317 526 L 412 581 L 312 636 Z" fill="#FFFFFF"/>
+</svg>
