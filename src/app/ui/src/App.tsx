@@ -7,6 +7,17 @@ import {
   enable as autostartEnable,
   disable as autostartDisable,
 } from "@tauri-apps/plugin-autostart";
+import { Banner, Button, Field, Segment, Stamp, StatLine, SwitchRow } from "./ui/controls";
+import type { Stat } from "./ui/controls";
+import {
+  destinationLabel,
+  fmtBytes,
+  fmtDateTime,
+  fmtDuration,
+  retentionLabel,
+  taskState,
+} from "./ui/format";
+import type { TaskState } from "./ui/format";
 
 type Destination =
   | { kind: "local"; path: string }
@@ -88,18 +99,6 @@ const S3_PROVIDERS: S3Provider[] = [
   },
 ];
 
-function destinationLabel(d: Destination): string {
-  return d.kind === "local" ? d.path : `s3://${d.bucket}/${d.prefix ? d.prefix + "/" : ""}`;
-}
-
-/** 保留策略的人读描述（任务行与面板共用）。 */
-function retentionLabel(r?: RetentionPolicy): string {
-  if (!r) return "保留最近 30 个";
-  if (r.kind === "count") return `保留最近 ${r.keep} 个`;
-  if (r.kind === "days") return `保留最近 ${r.days} 天`;
-  return "不自动清理";
-}
-
 /** 把前端侧的通道状态写进后端日志：webview 无法直接写盘，排查只能靠这条回传。 */
 function uiLog(message: string) {
   void invoke("ui_log", { message }).catch(() => {});
@@ -107,29 +106,6 @@ function uiLog(message: string) {
 
 /** 超过这个文件数就提示改用对象存储（FR-16）：大量小文件在本地/云盘目录下开销高。 */
 const MANY_FILES_THRESHOLD = 50_000;
-
-/** 字节数 → 人读单位（进度与速率共用）。 */
-function fmtBytes(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0 B";
-  if (n < 1024) return `${Math.round(n)} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let v = n / 1024;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${v >= 10 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
-}
-
-/** 秒数 → 「N 分 M 秒」；未知返回破折号。 */
-function fmtDuration(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return "—";
-  if (sec < 60) return `${Math.ceil(sec)} 秒`;
-  const m = Math.floor(sec / 60);
-  const s = Math.ceil(sec % 60);
-  return `${m} 分 ${s} 秒`;
-}
 
 // design §9 事件流（UI 消费口径，与同步历史一致）
 interface SnapshotInfo {
@@ -224,6 +200,12 @@ interface TaskRuntime {
   doneFiles?: number;
   /** 失败文件与原因（同步或恢复）：逐条可见，不静默。 */
   failed?: [string, string][];
+  /** 是否至少跑过一轮（决定「已完成 / 未启动」）。 */
+  hasRun?: boolean;
+  /** 上一轮同步的账目数字（扫描 / 变更 / 未变 / 上传块）。 */
+  lastStats?: Stat[];
+  /** 上一轮的附加提示（如文件数过多）。 */
+  lastHint?: string;
 }
 
 // 换机导入（FR-42）：目的地里发现的候选任务（仅元信息）
@@ -287,6 +269,15 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   // 开机自启（FR-04）：状态来自系统，不在本地配置里
   const [autoStart, setAutoStart] = useState(false);
+
+  // 新建表单的首个无效字段焦点（提交失败时把键盘带回现场）
+  const nameRef = useRef<HTMLInputElement>(null);
+  const sourceRef = useRef<HTMLInputElement>(null);
+  const destRef = useRef<HTMLInputElement>(null);
+  const s3EndpointRef = useRef<HTMLInputElement>(null);
+  const s3BucketRef = useRef<HTMLInputElement>(null);
+  const s3KeyRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     void autostartIsEnabled()
@@ -362,6 +353,8 @@ export default function App() {
 
   // 同步历史（FR-32）：按任务展开最近若干轮
   const [historyTaskId, setHistoryTaskId] = useState<string | null>(null);
+  /** 「更多」块展开的任务（块级菜单，不撑开动作行）。 */
+  const [menuTaskId, setMenuTaskId] = useState<string | null>(null);
   const [historyRows, setHistoryRows] = useState<HistoryRow[]>([]);
   const [historyMsg, setHistoryMsg] = useState("");
 
@@ -422,6 +415,8 @@ export default function App() {
                 running: true,
                 lastLine: "正在解锁并准备（若系统弹出钥匙串请求，请选择「始终允许」）…",
                 lastResult: undefined,
+                lastStats: undefined,
+                lastHint: undefined,
                 recent: [],
                 totalFiles: undefined,
                 totalBytes: undefined,
@@ -439,6 +434,8 @@ export default function App() {
                 running: true,
                 lastLine: "扫描源目录…",
                 lastResult: undefined,
+                lastStats: undefined,
+                lastHint: undefined,
                 recent: [],
                 totalFiles: undefined,
                 totalBytes: undefined,
@@ -485,7 +482,15 @@ export default function App() {
             };
           case "roundDone": {
             const s = ev.stats!;
-            const failedNote = s.failed.length > 0 ? `，失败 ${s.failed.length} 个文件` : "";
+            const stats: Stat[] = [
+              { label: "扫描", value: String(s.scannedFiles) },
+              { label: "变更", value: String(s.changedFiles) },
+              { label: "未变", value: String(s.unchangedFiles) },
+              { label: "上传块", value: String(s.uploadedBlocks) },
+            ];
+            if (s.failed.length > 0) {
+              stats.push({ label: "失败", value: String(s.failed.length), tone: "err" });
+            }
             return {
               ...base,
               [ev.taskId]: {
@@ -493,11 +498,13 @@ export default function App() {
                 lastLine: "",
                 // 完成后保留本轮最近文件，方便回看「同步了哪些」
                 recent: cur.recent,
-                lastResult: `扫描 ${s.scannedFiles} · 变更 ${s.changedFiles} ·  未变 ${s.unchangedFiles} · 上传块 ${s.uploadedBlocks}${failedNote}${
+                lastResult: undefined,
+                hasRun: true,
+                lastStats: stats,
+                lastHint:
                   s.scannedFiles > MANY_FILES_THRESHOLD
-                    ? " · 文件数较多，建议改用对象存储"
-                    : ""
-                }`,
+                    ? "文件数较多，建议改用对象存储。"
+                    : undefined,
                 failed: s.failed,
               },
             };
@@ -509,6 +516,9 @@ export default function App() {
                 running: false,
                 lastLine: "",
                 lastResult: `错误：${ev.message}`,
+                hasRun: true,
+                lastStats: undefined,
+                lastHint: undefined,
                 // 保留已记录的单文件失败（整轮出错不代表那些失败没发生）
                 failed: cur.failed,
               },
@@ -521,16 +531,20 @@ export default function App() {
             return { ...base, [ev.taskId]: { ...cur, lastLine: `恢复失败 ${ev.relPath}：${ev.reason}` } };
           case "restoreDone": {
             const s = ev.restoreStats!;
-            const parts = [`恢复 ${s.restored}/${s.totalFiles}`, `校验通过 ${s.verified}`];
-            if (s.cancelled) parts.unshift("已取消");
-            if (s.mismatched.length > 0) parts.push(`内容不符 ${s.mismatched.length}`);
-            if (s.failed.length > 0) parts.push(`失败 ${s.failed.length}`);
+            const parts: string[] = [];
+            if (s.cancelled) parts.push("已取消");
+            parts.push(`恢复 ${s.restored}/${s.totalFiles} 个文件，校验通过 ${s.verified} 个`);
+            if (s.mismatched.length > 0) parts.push(`内容不符 ${s.mismatched.length} 个`);
+            if (s.failed.length > 0) parts.push(`失败 ${s.failed.length} 个`);
             return {
               ...base,
               [ev.taskId]: {
                 running: false,
                 lastLine: "",
-                lastResult: parts.join(" · "),
+                lastResult: parts.join("；"),
+                hasRun: true,
+                lastStats: undefined,
+                lastHint: undefined,
                 failed: s.failed,
               },
             };
@@ -584,18 +598,35 @@ export default function App() {
                   cur.lastLine && cur.lastLine !== "启动中…" ? cur.lastLine : "同步进行中…";
                 next[s.taskId] = { ...cur, running: true, lastLine: line };
               } else {
-                const failedNote =
-                  s.stats && s.stats.failed.length > 0 ? `，失败 ${s.stats.failed.length} 个文件` : "";
-                const result = s.stats
-                  ? `扫描 ${s.stats.scannedFiles} · 变更 ${s.stats.changedFiles} · 未变 ${s.stats.unchangedFiles} · 上传块 ${s.stats.uploadedBlocks}${failedNote}`
-                  : s.message || cur.lastResult;
-                next[s.taskId] = {
-                  ...cur,
-                  running: false,
-                  lastLine: "",
-                  lastResult: result,
-                  failed: s.stats?.failed ?? cur.failed,
-                };
+                const stats: Stat[] | undefined = s.stats
+                  ? [
+                      { label: "扫描", value: String(s.stats.scannedFiles) },
+                      { label: "变更", value: String(s.stats.changedFiles) },
+                      { label: "未变", value: String(s.stats.unchangedFiles) },
+                      { label: "上传块", value: String(s.stats.uploadedBlocks) },
+                      ...(s.stats.failed.length > 0
+                        ? [{ label: "失败", value: String(s.stats.failed.length), tone: "err" as const }]
+                        : []),
+                    ]
+                  : undefined;
+                next[s.taskId] = s.stats
+                  ? {
+                      ...cur,
+                      running: false,
+                      lastLine: "",
+                      lastResult: undefined,
+                      hasRun: true,
+                      lastStats: stats,
+                      lastHint: undefined,
+                      failed: s.stats.failed,
+                    }
+                  : {
+                      ...cur,
+                      running: false,
+                      lastLine: "",
+                      lastResult: s.message || cur.lastResult,
+                      failed: cur.failed,
+                    };
               }
             }
             return next;
@@ -614,7 +645,7 @@ export default function App() {
       // 成功时清掉上一次「读取失败」的残留提示
       setMessage((m) => (m.startsWith("读取任务列表失败") ? "" : m));
     } catch (e) {
-      setMessage(`读取任务列表失败：${e}`);
+      setMessage(`读取任务列表失败：${e}。确认应用已启动后点「刷新」重试。`);
     }
   }
 
@@ -887,6 +918,31 @@ export default function App() {
   }
 
   async function submit() {
+    if (!name.trim()) {
+      setMessage("先填写任务名称，再创建。");
+      nameRef.current?.focus();
+      return;
+    }
+    if (!sourcePath) {
+      setMessage("先选择要备份的源目录。");
+      sourceRef.current?.focus();
+      return;
+    }
+    if (destKind === "local" && !destPath) {
+      setMessage("先选择目的地目录。");
+      destRef.current?.focus();
+      return;
+    }
+    if (destKind === "s3" && !(s3Endpoint.trim() && s3Region.trim() && s3Bucket.trim() && s3AccessKey.trim() && s3SecretKey)) {
+      setMessage("先补全 S3 的 endpoint、region、bucket 与访问密钥。");
+      (s3Endpoint.trim() ? s3KeyRef : s3EndpointRef).current?.focus();
+      return;
+    }
+    if (encryption && password.length < 8) {
+      setMessage("口令至少 8 个字符。");
+      passwordRef.current?.focus();
+      return;
+    }
     setBusy(true);
     setMessage("");
     try {
@@ -1105,22 +1161,6 @@ export default function App() {
     }
   }
 
-  /// 任务显示状态（用户定义的语义）：
-  /// 同步中 / 已完成 / 未启动（自动同步关闭）/ 暂停 / 错误 / 等待同步（已开但没跑过）
-  function taskState(
-    t: TaskEntry,
-    rt?: TaskRuntime,
-    locked: string[] = [],
-  ): "syncing" | "done" | "not_started" | "paused" | "error" | "locked" {
-    if (t.paused) return "paused";
-    if (rt?.running) return "syncing";
-    // 加密 + 自动同步开启 + 本进程未解锁（重启后常见）：自动同步不会跑，需要输一次口令
-    if (locked.includes(t.taskId)) return "locked";
-    if (rt?.lastResult?.startsWith("错误")) return "error";
-    if (!t.autoSync) return "not_started";
-    return rt?.lastResult ? "done" : "not_started";
-  }
-
   /// 「未启动」→「启动同步」：开启自动同步并立即跑一轮（加密任务先要口令）
   async function onStartSync(t: TaskEntry) {
     try {
@@ -1153,164 +1193,260 @@ export default function App() {
     startSync(t);
   }
 
+  function messageTone(text: string) {
+    return /失败|错误/.test(text) ? ("alert" as const) : ("info" as const);
+  }
+
+  function stateStamp(state: TaskState) {
+    switch (state) {
+      case "syncing":
+        return <Stamp tone="sync">同步中</Stamp>;
+      case "done":
+        return <Stamp tone="done">已完成</Stamp>;
+      case "locked":
+        return <Stamp tone="lock">待解锁</Stamp>;
+      case "paused":
+        return <Stamp tone="pause">暂停</Stamp>;
+      case "error":
+        return <Stamp tone="err">错误</Stamp>;
+      default:
+        return <Stamp>未启动</Stamp>;
+    }
+  }
+
   if (view === "create") {
     const destReady =
       destKind === "local"
         ? Boolean(destPath)
         : Boolean(s3Endpoint.trim() && s3Region.trim() && s3Bucket.trim() && s3AccessKey.trim() && s3SecretKey);
-    const canSubmit =
-      name.trim() && sourcePath && destReady && (!encryption || password.length >= 8);
+    const canSubmit = Boolean(
+      name.trim() && sourcePath && destReady && (!encryption || password.length >= 8),
+    );
     return (
       <div className="app">
-        <header className="topbar">
-          <div>
+        <a className="skip" href="#main">跳到主内容</a>
+        <header className="masthead">
+          <div className="brand">
+            <p className="wordmark">EverSync</p>
             <h1>新建同步任务</h1>
-            <p className="subtitle">选择源目录，备份到本地磁盘或 S3 兼容存储</p>
+            <p className="subtitle">选择一个源目录，持续备份到本地磁盘或 S3 兼容存储。</p>
           </div>
-          <div className="topbar-actions">
-            <button className="btn" onClick={() => setView("list")}>返回</button>
+          <div className="masthead-actions">
+            <Button onClick={() => { setView("list"); void refreshTasks(); }}>返回任务列表</Button>
           </div>
         </header>
 
-        {message && <div className="banner">{message}</div>}
-
-        <section className="card form">
-          <div className="field">
-            <label>任务名称</label>
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：工作文档备份" />
-          </div>
-
-          <div className="field">
-            <label>源目录</label>
-            <div className="row">
-              <input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} placeholder="/path/to/source" />
-              <button className="btn" onClick={() => pickDir("source")}>选择…</button>
-            </div>
-          </div>
-
-          <div className="field">
-            <label>目的地类型</label>
-            <div className="segment">
-              <label>
-                <input type="radio" checked={destKind === "local"} onChange={() => setDestKind("local")} />
-                本地目录
-              </label>
-              <label>
+        <main className="sheet" id="main" tabIndex={-1}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!busy) void submit();
+            }}
+          >
+            <section className="form-section" aria-labelledby="sec-source">
+              <h2 id="sec-source">源与去向</h2>
+              <Field id="task-name" label="任务名称" hint="列表里用它识别这条备份。">
                 <input
-                  type="radio"
-                  checked={destKind === "s3"}
-                  onChange={() => {
-                    setDestKind("s3");
-                    if (!s3Endpoint.trim()) applyS3Provider(s3Provider);
+                  id="task-name"
+                  ref={nameRef}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="例如：工作文档备份"
+                  autoComplete="off"
+                />
+              </Field>
+
+              <Field id="source-path" label="源目录">
+                <div className="row">
+                  <input
+                    id="source-path"
+                    ref={sourceRef}
+                    value={sourcePath}
+                    onChange={(e) => setSourcePath(e.target.value)}
+                    placeholder="/Users/…/Documents"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <Button onClick={() => void pickDir("source")}>选择…</Button>
+                </div>
+              </Field>
+
+              <div className="field">
+                <span className="field-label" id="dest-kind-label">目的地类型</span>
+                <Segment
+                  label="目的地类型"
+                  value={destKind}
+                  onChange={(v) => {
+                    setDestKind(v);
+                    if (v === "s3" && !s3Endpoint.trim()) applyS3Provider(s3Provider);
                   }}
-                />
-                S3 兼容存储
-              </label>
-            </div>
-          </div>
-
-          {destKind === "local" ? (
-            <div className="field">
-              <label>目的地目录</label>
-              <div className="row">
-                <input value={destPath} onChange={(e) => setDestPath(e.target.value)} placeholder="/path/to/dest" />
-                <button className="btn" onClick={() => pickDir("dest")}>选择…</button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="field">
-                <label>服务商</label>
-                <select value={s3Provider} onChange={(e) => applyS3Provider(e.target.value)}>
-                  {S3_PROVIDERS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="hint">
-                  {S3_PROVIDERS.find((p) => p.id === s3Provider)?.hint ?? ""}
-                </span>
-              </div>
-              <div className="field">
-                <label>Endpoint</label>
-                <input
-                  value={s3Endpoint}
-                  onChange={(e) => setS3Endpoint(e.target.value)}
-                  placeholder="https://s3.us-east-1.amazonaws.com 或 https://oss-cn-hangzhou.aliyuncs.com"
+                  options={[
+                    { value: "local", label: "本地目录" },
+                    { value: "s3", label: "S3 兼容存储" },
+                  ]}
                 />
               </div>
-              <div className="field">
-                <label>Region</label>
-                <input value={s3Region} onChange={(e) => setS3Region(e.target.value)} placeholder="us-east-1" />
-              </div>
-              <div className="field">
-                <label>Bucket</label>
-                <input value={s3Bucket} onChange={(e) => setS3Bucket(e.target.value)} placeholder="my-bucket" />
-              </div>
-              <div className="field">
-                <label>前缀</label>
-                <input value={s3Prefix} onChange={(e) => setS3Prefix(e.target.value)} placeholder="eversync" />
-                <span className="hint">桶内任务隔离目录，可留空</span>
-              </div>
-              <div className="field">
-                <label>Access Key ID</label>
-                <input value={s3AccessKey} onChange={(e) => setS3AccessKey(e.target.value)} />
-              </div>
-              <div className="field">
-                <label>Secret Access Key</label>
-                <input type="password" value={s3SecretKey} onChange={(e) => setS3SecretKey(e.target.value)} />
-                <span className="hint">只存系统 Keychain，不写入任何配置文件</span>
-              </div>
-            </>
-          )}
 
-          <div className="field">
-            <label>排除规则</label>
-            <textarea rows={3} value={excludes} onChange={(e) => setExcludes(e.target.value)} />
-            <span className="hint">每行一条 glob，如 node_modules/</span>
-          </div>
-
-          <div className="field">
-            <label>选项</label>
-            <label className="switch">
-              <input type="checkbox" checked={encryption} onChange={(e) => setEncryption(e.target.checked)} />
-              端到端加密（运行期不可更改）
-            </label>
-            <label className="switch">
-              <input type="checkbox" checked={autoSync} onChange={(e) => setAutoSync(e.target.checked)} />
-              后台自动同步（源目录变化后自动触发）
-            </label>
-          </div>
-
-          {encryption && (
-            <div className="field">
-              <label>口令</label>
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
-              <span className="hint">至少 8 字符。口令与密钥文件全部丢失后数据不可恢复。</span>
-              <label className="switch">
-                <input
-                  type="checkbox"
-                  checked={rememberPassword}
-                  onChange={(e) => setRememberPassword(e.target.checked)}
-                />
-                记住口令（存入系统 Keychain）
-              </label>
-              {rememberPassword && (
-                <span className="hint">
-                  系统首次请求钥匙串授权时请选择「始终允许」；同一进程内只会请求一次。
-                </span>
+              {destKind === "local" ? (
+                <Field
+                  id="dest-path"
+                  label="目的地目录"
+                  hint="可以是 OneDrive / iCloud 等云客户端同步目录；上传由客户端完成。"
+                >
+                  <div className="row">
+                    <input
+                      id="dest-path"
+                      ref={destRef}
+                      value={destPath}
+                      onChange={(e) => setDestPath(e.target.value)}
+                      placeholder="/Users/…/Backups/EverSync"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <Button onClick={() => void pickDir("dest")}>选择…</Button>
+                  </div>
+                </Field>
+              ) : (
+                <>
+                  <Field
+                    id="s3-provider"
+                    label="服务商"
+                    hint={S3_PROVIDERS.find((p) => p.id === s3Provider)?.hint}
+                  >
+                    <select id="s3-provider" value={s3Provider} onChange={(e) => applyS3Provider(e.target.value)}>
+                      {S3_PROVIDERS.map((p) => (
+                        <option key={p.id} value={p.id}>{p.label}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <div className="grid-2">
+                    <Field id="s3-endpoint" label="Endpoint">
+                      <input
+                        id="s3-endpoint"
+                        ref={s3EndpointRef}
+                        value={s3Endpoint}
+                        onChange={(e) => setS3Endpoint(e.target.value)}
+                        placeholder="https://s3.us-east-1.amazonaws.com"
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </Field>
+                    <Field id="s3-region" label="Region">
+                      <input
+                        id="s3-region"
+                        value={s3Region}
+                        onChange={(e) => setS3Region(e.target.value)}
+                        placeholder="us-east-1"
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </Field>
+                    <Field id="s3-bucket" label="Bucket">
+                      <input
+                        id="s3-bucket"
+                        ref={s3BucketRef}
+                        value={s3Bucket}
+                        onChange={(e) => setS3Bucket(e.target.value)}
+                        placeholder="my-bucket"
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </Field>
+                    <Field id="s3-prefix" label="前缀" hint="桶内的任务隔离目录，可留空。">
+                      <input
+                        id="s3-prefix"
+                        value={s3Prefix}
+                        onChange={(e) => setS3Prefix(e.target.value)}
+                        placeholder="eversync"
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </Field>
+                  </div>
+                  <div className="grid-2">
+                    <Field id="s3-access-key" label="Access Key ID">
+                      <input
+                        id="s3-access-key"
+                        ref={s3KeyRef}
+                        value={s3AccessKey}
+                        onChange={(e) => setS3AccessKey(e.target.value)}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </Field>
+                    <Field id="s3-secret-key" label="Secret Access Key" hint="只存入系统钥匙串，不写入配置文件。">
+                      <input
+                        id="s3-secret-key"
+                        type="password"
+                        value={s3SecretKey}
+                        onChange={(e) => setS3SecretKey(e.target.value)}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </Field>
+                  </div>
+                </>
               )}
-            </div>
-          )}
+            </section>
 
-          <div className="footer">
-            <button className="btn primary" disabled={busy || !canSubmit} onClick={submit}>
-              {busy ? "创建中…" : "创建任务"}
-            </button>
-            <button className="btn" onClick={() => setView("list")}>取消</button>
-          </div>
-        </section>
+            <section className="form-section" aria-labelledby="sec-policy">
+              <h2 id="sec-policy">策略</h2>
+              <Field id="excludes" label="排除规则" hint="每行一条 glob，例如 node_modules/、*.tmp。">
+                <textarea
+                  id="excludes"
+                  rows={3}
+                  value={excludes}
+                  onChange={(e) => setExcludes(e.target.value)}
+                  spellCheck={false}
+                />
+              </Field>
+              <div className="switches">
+                <SwitchRow checked={autoSync} onChange={setAutoSync}>
+                  后台自动同步：目录变化后自动触发
+                </SwitchRow>
+                <SwitchRow checked={encryption} onChange={setEncryption}>
+                  端到端加密：创建后不可更改
+                </SwitchRow>
+              </div>
+            </section>
+
+            <section className="form-section" aria-labelledby="sec-cred">
+              <h2 id="sec-cred">凭据</h2>
+              {encryption ? (
+                <>
+                  <Field
+                    id="task-password"
+                    label="口令"
+                    hint="至少 8 个字符。口令与密钥文件全部丢失后，数据无法恢复——EverSync 不托管副本。"
+                  >
+                    <input
+                      id="task-password"
+                      ref={passwordRef}
+                      type="password"
+                      autoComplete="new-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                  </Field>
+                  <SwitchRow checked={rememberPassword} onChange={setRememberPassword}>
+                    {rememberPassword
+                      ? "记住口令，存入系统钥匙串；首次授权请选「始终允许」，同一进程内只请求一次。"
+                      : "记住口令，存入系统钥匙串"}
+                  </SwitchRow>
+                </>
+              ) : (
+                <p className="hint">未加密任务直接写入目的地，不需要凭据；加密开关创建后不可更改。</p>
+              )}
+            </section>
+
+            <div className="form-actions">
+              <Button type="submit" variant="primary" disabled={busy || !canSubmit}>
+                {busy ? "创建中…" : "创建任务"}
+              </Button>
+              <Button onClick={() => { setView("list"); void refreshTasks(); }}>取消</Button>
+            </div>
+          </form>
+        </main>
       </div>
     );
   }
@@ -1323,171 +1459,185 @@ export default function App() {
       (!importPick?.encrypted || importPassword.length > 0 || Boolean(importKeyfile));
     return (
       <div className="app">
-        <header className="topbar">
-          <div>
+        <a className="skip" href="#main">跳到主内容</a>
+        <header className="masthead">
+          <div className="brand">
+            <p className="wordmark">EverSync</p>
             <h1>导入已有备份</h1>
-            <p className="subtitle">换机或重装后，从备份目录找回任务，再选择快照恢复</p>
+            <p className="subtitle">换机或重装后，从备份目录找回任务，再选择快照恢复。</p>
           </div>
-          <div className="topbar-actions">
-            <button className="btn" onClick={() => setView("list")}>返回</button>
+          <div className="masthead-actions">
+            <Button onClick={() => { setView("list"); void refreshTasks(); }}>返回任务列表</Button>
           </div>
         </header>
 
-        {message && <div className="banner">{message}</div>}
+        <main className="sheet" id="main" tabIndex={-1}>
+          {message && <Banner tone={messageTone(message)}>{message}</Banner>}
 
-        <section className="card form">
-          <div className="field">
-            <label>备份所在目录（目的地根）</label>
-            <div className="row">
-              <input
-                value={importDest}
-                onChange={(e) => setImportDest(e.target.value)}
-                placeholder="/path/to/destination"
-              />
-              <button className="btn" onClick={() => void pickImportDir("dest")}>选择…</button>
-              <button className="btn primary" disabled={importBusy} onClick={() => void scanImport()}>
-                {importBusy ? "扫描中…" : "扫描"}
-              </button>
-            </div>
-            <span className="hint">指向 EverSync 备份的根目录；任务在 eversync/ 子目录下</span>
-          </div>
+          <section className="form-section" aria-labelledby="sec-import-dest">
+            <h2 id="sec-import-dest">备份来源</h2>
+            <Field
+              id="import-dest"
+              label="备份所在目录（目的地根）"
+              hint="指向 EverSync 备份的根目录，任务数据在其 eversync/ 子目录下。"
+            >
+              <div className="row">
+                <input
+                  id="import-dest"
+                  value={importDest}
+                  onChange={(e) => setImportDest(e.target.value)}
+                  placeholder="/Users/…/Backups/EverSync"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <Button onClick={() => void pickImportDir("dest")}>选择…</Button>
+                <Button variant="primary" disabled={importBusy} onClick={() => void scanImport()}>
+                  {importBusy ? "扫描中…" : "扫描"}
+                </Button>
+              </div>
+            </Field>
 
-          {importMsg && <div className="banner">{importMsg}</div>}
+            {importMsg && <Banner tone={messageTone(importMsg)}>{importMsg}</Banner>}
 
-          {importScan && importScan.skipped.length > 0 && (
-            <div className="field">
-              <label>已跳过（{importScan.skipped.length}）</label>
-              {importScan.skipped.map(([name, reason]) => (
-                <span className="hint" key={`${name}-${reason}`}>
-                  {name}：{reason}
-                </span>
-              ))}
-            </div>
-          )}
+            {importScan && importScan.skipped.length > 0 && (
+              <div className="field">
+                <span className="field-label">已跳过 {importScan.skipped.length} 个目录</span>
+                <ul className="issue-list">
+                  {importScan.skipped.map(([name, reason]) => (
+                    <li key={`${name}-${reason}`}>
+                      <span className="mono">{name}</span>：{reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
-          {importScan && importScan.candidates.length > 0 && (
-            <div className="field">
-              <label>发现的任务（{importScan.candidates.length}）</label>
-              {importScan.candidates.map((c) => (
-                <label className="switch" key={c.taskId}>
-                  <input
-                    type="radio"
-                    checked={importPick?.taskId === c.taskId}
-                    onChange={() => selectImportCandidate(c)}
-                  />
-                  {c.taskId.slice(0, 8)}… · {new Date(c.createdAt * 1000).toLocaleDateString()}
-                  {c.encrypted ? " · 加密" : " · 未加密"} · {c.snapshotCount} 个版本
-                  {c.hasHead ? "" : " · 从未完成同步"}
-                </label>
-              ))}
-            </div>
-          )}
+            {importScan && importScan.candidates.length > 0 && (
+              <fieldset className="pick-list">
+                <legend>发现 {importScan.candidates.length} 个任务，选择一个导入</legend>
+                {importScan.candidates.map((c) => (
+                  <label className="pick" key={c.taskId}>
+                    <input
+                      type="radio"
+                      name="import-pick"
+                      checked={importPick?.taskId === c.taskId}
+                      onChange={() => selectImportCandidate(c)}
+                    />
+                    <span className="mono">{c.taskId.slice(0, 8)}</span>
+                    <span>{fmtDateTime(c.createdAt)}</span>
+                    <span className="chip">{c.encrypted ? "加密" : "未加密"}</span>
+                    <span>{c.snapshotCount} 个版本</span>
+                    {!c.hasHead && <span className="chip warn">从未完成同步</span>}
+                  </label>
+                ))}
+              </fieldset>
+            )}
+          </section>
 
           {importPick && (
-            <>
-              <div className="field">
-                <label>任务名称</label>
-                <input value={importName} onChange={(e) => setImportName(e.target.value)} />
-                <span className="hint">备份里不存任务名称（避免泄露元信息），这里重新起名</span>
-              </div>
-
-              <div className="field">
-                <label>源目录（本机路径）</label>
+            <section className="form-section" aria-labelledby="sec-import-task">
+              <h2 id="sec-import-task">恢复后的任务信息</h2>
+              <Field
+                id="import-name"
+                label="任务名称"
+                hint="备份里不存任务名称（避免泄露元信息），这里重新起名。"
+              >
+                <input
+                  id="import-name"
+                  value={importName}
+                  onChange={(e) => setImportName(e.target.value)}
+                  autoComplete="off"
+                />
+              </Field>
+              <Field
+                id="import-source"
+                label="源目录（本机路径）"
+                hint="换机后路径通常不同，指定本机的备份来源目录。"
+              >
                 <div className="row">
                   <input
+                    id="import-source"
                     value={importSource}
                     onChange={(e) => setImportSource(e.target.value)}
-                    placeholder="/path/to/source"
+                    placeholder="/Users/…/Documents"
+                    autoComplete="off"
+                    spellCheck={false}
                   />
-                  <button className="btn" onClick={() => void pickImportDir("source")}>选择…</button>
+                  <Button onClick={() => void pickImportDir("source")}>选择…</Button>
                 </div>
-                <span className="hint">换机后路径通常不同，这里指定本机的备份来源目录</span>
-              </div>
-
-              <div className="field">
-                <label>排除规则</label>
+              </Field>
+              <Field id="import-excludes" label="排除规则" hint="每行一条 glob，例如 node_modules/。">
                 <textarea
+                  id="import-excludes"
                   rows={3}
                   value={importExcludes}
                   onChange={(e) => setImportExcludes(e.target.value)}
+                  spellCheck={false}
                 />
-                <span className="hint">每行一条 glob，如 node_modules/</span>
-              </div>
-
-              <div className="field">
-                <label>选项</label>
-                <label className="switch">
-                  <input
-                    type="checkbox"
-                    checked={importAutoSync}
-                    onChange={(e) => setImportAutoSync(e.target.checked)}
-                  />
-                  导入后开启后台自动同步
-                </label>
-              </div>
-
+              </Field>
+              <SwitchRow checked={importAutoSync} onChange={setImportAutoSync}>
+                导入后开启后台自动同步
+              </SwitchRow>
               {importPick.encrypted && (
-                <div className="field">
-                  <label>解锁凭据</label>
-                  <input
-                    type="password"
-                    value={importPassword}
-                    onChange={(e) => setImportPassword(e.target.value)}
-                    placeholder="口令（与密钥文件二选一）"
-                  />
-                  <div className="row">
-                    <input
-                      value={importKeyfile}
-                      onChange={(e) => setImportKeyfile(e.target.value)}
-                      placeholder="密钥文件路径"
-                    />
-                    <button className="btn" onClick={() => void pickImportKeyfile()}>选择…</button>
+                <>
+                  <div className="field">
+                    <label className="field-label" htmlFor="import-password">解锁凭据</label>
+                    <div className="grid-2">
+                      <input
+                        id="import-password"
+                        type="password"
+                        autoComplete="off"
+                        value={importPassword}
+                        onChange={(e) => setImportPassword(e.target.value)}
+                        placeholder="任务口令（与密钥文件二选一）…"
+                      />
+                      <div className="row">
+                        <input
+                          value={importKeyfile}
+                          onChange={(e) => setImportKeyfile(e.target.value)}
+                          placeholder="密钥文件路径…"
+                          aria-label="密钥文件路径"
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                        <Button onClick={() => void pickImportKeyfile()}>选择…</Button>
+                      </div>
+                    </div>
+                    <p className="hint">口令与密钥文件是恢复数据的唯一凭据；导入时会先校验。</p>
                   </div>
-                  <span className="hint">口令与密钥文件是恢复数据的唯一凭据；导入时会先校验</span>
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      checked={importRemember}
-                      onChange={(e) => setImportRemember(e.target.checked)}
-                    />
-                    记住口令（存入系统 Keychain；密钥文件不支持记住）
-                  </label>
-                </div>
+                  <SwitchRow checked={importRemember} onChange={setImportRemember}>
+                    记住口令，存入系统钥匙串（密钥文件不支持记住）
+                  </SwitchRow>
+                </>
               )}
-
-              <div className="footer">
-                <button
-                  className="btn primary"
-                  disabled={importBusy || !canImport}
-                  onClick={() => void submitImport()}
-                >
+              <div className="form-actions">
+                <Button variant="primary" disabled={importBusy || !canImport} onClick={() => void submitImport()}>
                   {importBusy ? "导入中…" : "导入任务"}
-                </button>
-                <button className="btn" onClick={() => setView("list")}>取消</button>
+                </Button>
+                <Button onClick={() => { setView("list"); void refreshTasks(); }}>取消</Button>
               </div>
-            </>
+            </section>
           )}
-        </section>
+        </main>
       </div>
     );
   }
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div>
+      <a className="skip" href="#main">跳到任务列表</a>
+      <header className="masthead">
+        <div className="brand">
           <h1>EverSync</h1>
-          <p className="subtitle">端到端加密同步 · 本地目录与 S3 兼容存储</p>
+          <p className="subtitle">备份台账：本地目录与 S3 兼容存储，加密可选。</p>
         </div>
-        <div className="topbar-actions">
-          <label className="switch">
-            <input type="checkbox" checked={autoStart} onChange={() => void toggleAutoStart()} />
+        <div className="masthead-actions">
+          <SwitchRow checked={autoStart} onChange={() => void toggleAutoStart()}>
             开机自启
-          </label>
-          <button className="btn" onClick={() => void exportDiagnostics()}>导出诊断</button>
-          <button className="btn" onClick={() => void refreshTasks()}>刷新</button>
-          <button
-            className="btn"
+          </SwitchRow>
+          <Button variant="ghost" onClick={() => void exportDiagnostics()}>导出诊断</Button>
+          <Button variant="ghost" onClick={() => void refreshTasks()}>刷新</Button>
+          <Button
             onClick={() => {
               setMessage("");
               setImportMsg("");
@@ -1497,9 +1647,9 @@ export default function App() {
             }}
           >
             导入备份
-          </button>
-          <button
-            className="btn primary"
+          </Button>
+          <Button
+            variant="primary"
             onClick={() => {
               setMessage("");
               void refreshTasks();
@@ -1507,568 +1657,597 @@ export default function App() {
             }}
           >
             新建任务
-          </button>
+          </Button>
         </div>
       </header>
 
-      {message && <div className="banner">{message}</div>}
+      {message && <Banner tone={messageTone(message)}>{message}</Banner>}
 
       {lockedIds.length > 0 && (
-        <div className="banner">
-          以下加密任务已开启自动同步，但需要先输入口令解锁（本进程内只需一次，之后全自动）：
-          {tasks
-            .filter((t) => lockedIds.includes(t.taskId))
-            .map((t) => (
-              <div className="locked-row" key={t.taskId}>
-                <span>{t.name}</span>
-                <button
-                  className="btn sm primary"
-                  onClick={() => {
-                    setPasswordPrompt(t.taskId);
-                    setPromptPassword("");
-                  }}
-                >
-                  输入口令解锁
-                </button>
-              </div>
-            ))}
-        </div>
+        <section className="strip" aria-label="待解锁的加密任务">
+          <p>以下加密任务已开启自动同步，输入一次口令即可解锁；本进程内只解锁一次，之后全自动运行。</p>
+          <ul className="strip-list">
+            {tasks
+              .filter((t) => lockedIds.includes(t.taskId))
+              .map((t) => (
+                <li key={t.taskId}>
+                  <span className="strip-name">{t.name}</span>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setPasswordPrompt(t.taskId);
+                      setPromptPassword("");
+                    }}
+                  >
+                    输入口令解锁
+                  </Button>
+                </li>
+              ))}
+          </ul>
+        </section>
       )}
 
-      {tasks.length === 0 ? (
-        <div className="empty">
-          <p>还没有任务</p>
-          <p className="muted">点右上角「新建任务」，开始你的第一条加密备份。</p>
-        </div>
-      ) : (
-        <div className="task-list">
-          {tasks.map((t) => {
-            const rt = runtime?.[t.taskId];
-            return (
-              <section className="card" key={t.taskId}>
-                <div className="card-head">
-                  <div className="card-title">
-                    <h2>{t.name}</h2>
-                    <div className="badges">
-                      {(() => {
-                        switch (taskState(t, rt, lockedIds)) {
-                          case "syncing":
-                            return <span className="badge info">同步中</span>;
-                          case "done":
-                            return <span className="badge ok">已完成</span>;
-                          case "not_started":
-                            return <span className="badge">未启动</span>;
-                          case "locked":
-                            return <span className="badge warn">待解锁</span>;
-                          case "paused":
-                            return <span className="badge warn">暂停</span>;
-                          case "error":
-                            return <span className="badge err">错误</span>;
-                        }
-                      })()}
-                      {t.encryption && <span className="badge">加密</span>}
-                      {t.passwordInKeychain && <span className="badge">Keychain</span>}
+      <main id="main" tabIndex={-1}>
+        {tasks.length === 0 ? (
+          <section className="empty">
+            <h2>还没有同步任务</h2>
+            <p>用右上角的「新建任务」创建第一条备份；已存在的备份可以用「导入备份」找回。</p>
+          </section>
+        ) : (
+          <div className="ledger">
+            {tasks.map((t) => {
+              const rt = runtime?.[t.taskId];
+              const state = taskState(t, rt, lockedIds);
+              return (
+                <article className="entry" key={t.taskId} aria-labelledby={`task-name-${t.taskId}`}>
+                  <div className="entry-head">
+                    <span className="task-ref" title={`任务 ${t.taskId}`}>{t.taskId.slice(0, 8)}</span>
+                    <h2 className="task-name" id={`task-name-${t.taskId}`}>{t.name}</h2>
+                    <div className="stamps">
+                      {stateStamp(state)}
+                      {t.encryption && <Stamp>加密</Stamp>}
+                      {t.passwordInKeychain && <Stamp>Keychain</Stamp>}
                     </div>
                   </div>
-                  <div className="actions">
-                    {(() => {
-                      const s = taskState(t, rt, lockedIds);
-                      if (s === "locked") {
-                        return (
-                          <button
-                            className="btn primary sm"
-                            onClick={() => {
-                              setPasswordPrompt(t.taskId);
-                              setPromptPassword("");
-                            }}
-                          >
-                            解锁并同步
-                          </button>
-                        );
-                      }
-                      if (s === "syncing") {
-                        return (
-                          <button className="btn primary sm" disabled>
-                            同步中…
-                          </button>
-                        );
-                      }
-                      if (s === "not_started") {
-                        return (
-                          <button className="btn primary sm" onClick={() => void onStartSync(t)}>
-                            启动同步
-                          </button>
-                        );
-                      }
-                      if (s === "paused") {
-                        return (
-                          <button className="btn primary sm" onClick={() => void togglePaused(t)}>
-                            恢复运行
-                          </button>
-                        );
-                      }
-                      return (
-                        <button className="btn primary sm" onClick={() => onSyncClick(t)}>
-                          立即同步
-                        </button>
-                      );
-                    })()}
-                    <button className="btn sm" disabled={rt?.running} onClick={() => void openRestore(t)}>
-                      恢复
-                    </button>
-                    {!["paused", "not_started", "locked"].includes(taskState(t, rt, lockedIds)) && (
-                      <button className="btn sm" disabled={rt?.running} onClick={() => void togglePaused(t)}>
-                        暂停
-                      </button>
-                    )}
-                    {rt?.running && (
-                      <button className="btn sm danger" onClick={() => void cancelTask(t)}>
-                        取消
-                      </button>
-                    )}
-                    <button className="btn sm" disabled={rt?.running} onClick={() => void runGc(t)}>
-                      清理旧快照
-                    </button>
-                    <button className="btn sm" onClick={() => void toggleHistory(t)}>
-                      {historyTaskId === t.taskId ? "收起历史" : "同步历史"}
-                    </button>
-                    <button className="btn sm" onClick={() => openRetention(t)}>
-                      {retentionTaskId === t.taskId ? "收起保留策略" : "保留策略"}
-                    </button>
-                    <button className="btn sm" onClick={() => openEdit(t)}>
-                      {editTaskId === t.taskId ? "收起编辑" : "编辑"}
-                    </button>
-                    {t.encryption && (
-                      <button className="btn sm" onClick={() => void openKeysPanel(t)}>
-                        密钥管理
-                      </button>
-                    )}
-                    <button className="btn sm danger" onClick={() => void deleteTask(t)}>
-                      删除
-                    </button>
-                  </div>
-                </div>
 
-                <dl className="meta">
-                  <div>
-                    <dt>源</dt>
-                    <dd title={t.sourcePath}>{t.sourcePath}</dd>
-                  </div>
-                  <div>
-                    <dt>目的地</dt>
-                    <dd title={destinationLabel(t.destination)}>{destinationLabel(t.destination)}</dd>
-                  </div>
-                </dl>
-
-                {t.destination.kind === "local" && (
-                  <p className="hint">
-                    云客户端（OneDrive / iCloud 等）的上传由其自行完成：跨机恢复前请先确认客户端已同步完成。
+                  <p className="route" title={`${t.sourcePath} → ${destinationLabel(t.destination)}`}>
+                    <span className="path">{t.sourcePath}</span>
+                    <span className="arrow" aria-hidden="true">→</span>
+                    <span className="path">{destinationLabel(t.destination)}</span>
                   </p>
-                )}
 
-                <label className="switch">
-                  <input type="checkbox" checked={t.autoSync} onChange={() => void toggleAutoSync(t)} />
-                  自动同步（文件变化后自动触发）
-                </label>
-
-                {(rt?.lastLine || rt?.lastResult || (rt?.recent?.length ?? 0) > 0 || (rt?.failed?.length ?? 0) > 0) && (
-                  <div className="progress">
-                    {typeof rt?.totalFiles === "number" && rt.totalFiles > 0 &&
-                      (() => {
-                        const doneBytes = rt.doneBytes ?? 0;
-                        // 速率用「本轮已处理字节 / 从扫描完成到现在的秒数」；剩余量按同一速率推算
-                        const elapsed = rt.startedAt
-                          ? Math.max(0.001, (Date.now() - rt.startedAt) / 1000)
-                          : 0;
-                        const rate = elapsed > 0 ? doneBytes / elapsed : 0;
-                        const remain =
-                          rate > 0 && rt.totalBytes
-                            ? Math.max(0, (rt.totalBytes - doneBytes) / rate)
+                  {(rt?.lastLine ||
+                    rt?.lastStats ||
+                    rt?.lastResult ||
+                    rt?.lastHint ||
+                    (rt?.recent?.length ?? 0) > 0 ||
+                    (rt?.failed?.length ?? 0) > 0) && (
+                    <div className="run">
+                      {typeof rt?.totalFiles === "number" && rt.totalFiles > 0 &&
+                        (() => {
+                          const doneFiles = rt.doneFiles ?? 0;
+                          const pct = Math.max(0, Math.min(100, Math.round((doneFiles / rt.totalFiles!) * 100)));
+                          const doneBytes = rt.doneBytes ?? 0;
+                          // 速率用「本轮已处理字节 / 从扫描完成到现在的秒数」；剩余量按同一速率推算
+                          const elapsed = rt.startedAt
+                            ? Math.max(0.001, (Date.now() - rt.startedAt) / 1000)
                             : 0;
-                        return (
-                          <div className="progress-head">
-                            <span>
-                              已完成 {rt.doneFiles ?? 0} / {rt.totalFiles}
-                              {rt.totalBytes
-                                ? ` · ${fmtBytes(doneBytes)} / ${fmtBytes(rt.totalBytes)}`
-                                : ""}
-                            </span>
-                            <div className="bar">
+                          const rate = elapsed > 0 ? doneBytes / elapsed : 0;
+                          const remain =
+                            rate > 0 && rt.totalBytes
+                              ? Math.max(0, (rt.totalBytes - doneBytes) / rate)
+                              : 0;
+                          return (
+                            <div className="bar-row">
                               <div
-                                className="bar-fill"
-                                style={{
-                                  width: `${Math.min(100, Math.round(((rt.doneFiles ?? 0) / rt.totalFiles) * 100))}%`,
-                                }}
-                              />
-                            </div>
-                            {rate > 0 && (
-                              <span className="hint">
-                                {fmtBytes(rate)}/s{remain > 0 ? ` · 剩余约 ${fmtDuration(remain)}` : ""}
+                                className="bar"
+                                role="progressbar"
+                                aria-label="同步进度"
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={pct}
+                                aria-valuetext={`${doneFiles}/${rt.totalFiles} 个文件，${fmtBytes(doneBytes)}${
+                                  rt.totalBytes ? ` / ${fmtBytes(rt.totalBytes)}` : ""
+                                }`}
+                              >
+                                <div className="bar-fill" style={{ width: `${pct}%` }} />
+                              </div>
+                              <span className="bar-meta mono">{pct}%</span>
+                              <span className="bar-meta mono">
+                                {doneFiles}/{rt.totalFiles} 个文件
                               </span>
-                            )}
-                          </div>
-                        );
-                      })()}
-                    {rt?.lastLine && <p className="mono">{rt.lastLine}</p>}
-                    {rt?.failed && rt.failed.length > 0 && (
-                      <details className="details">
-                        <summary>失败 {rt.failed.length} 个文件（点开看原因）</summary>
-                        <ul className="failed-list">
-                          {rt.failed.slice(0, 20).map(([rel, reason], i) => (
-                            <li key={`${rel}-${i}`}>
-                              {rel}：{reason}
-                            </li>
-                          ))}
-                        </ul>
-                        {rt.failed.length > 20 && (
-                          <p className="hint">仅显示前 20 条，共 {rt.failed.length} 条</p>
-                        )}
-                      </details>
-                    )}
-                    {rt?.recent && rt.recent.length > 0 && (
-                      <details className="details">
-                        <summary>同步明细（最近 {rt.recent.length} 个文件）</summary>
-                        <ul className="recent">
-                          {rt.recent.map((f, i) => (
-                            <li key={`${f}-${i}`}>{f}</li>
-                          ))}
-                        </ul>
-                      </details>
-                    )}
-                    {rt?.lastResult && <p className="result">{rt.lastResult}</p>}
-                  </div>
-                )}
+                              {rt.totalBytes ? (
+                                <span className="bar-meta mono">
+                                  {fmtBytes(doneBytes)} / {fmtBytes(rt.totalBytes)}
+                                </span>
+                              ) : null}
+                              {rate > 0 && <span className="bar-meta mono">{fmtBytes(rate)}/s</span>}
+                              {rate > 0 && remain > 0 && (
+                                <span className="bar-meta mono">剩余约 {fmtDuration(remain)}</span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      {rt?.lastLine && <p className="line mono">{rt.lastLine}</p>}
+                      {rt?.lastStats && <StatLine items={rt.lastStats} />}
+                      {rt?.lastHint && <p className="hint">{rt.lastHint}</p>}
+                      {rt?.lastResult && <p className="result">{rt.lastResult}</p>}
+                      {(rt?.failed?.length ?? 0) > 0 && (
+                        <details className="fold">
+                          <summary>失败 {rt!.failed!.length} 个文件，展开看原因</summary>
+                          <ul className="issue-list">
+                            {rt!.failed!.slice(0, 20).map(([rel, reason], i) => (
+                              <li key={`${rel}-${i}`}>
+                                <span className="mono">{rel}</span>：{reason}
+                              </li>
+                            ))}
+                          </ul>
+                          {rt!.failed!.length > 20 && (
+                            <p className="hint">仅显示前 20 条，共 {rt!.failed!.length} 条。</p>
+                          )}
+                        </details>
+                      )}
+                      {(rt?.recent?.length ?? 0) > 0 && (
+                        <details className="fold">
+                          <summary>最近同步的 {rt!.recent!.length} 个文件</summary>
+                          <ul className="file-list">
+                            {rt!.recent!.map((f, i) => (
+                              <li className="mono" key={`${f}-${i}`}>{f}</li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                    </div>
+                  )}
 
-                {historyTaskId === t.taskId && (
-                  <div className="progress">
-                    {historyMsg && <p className="hint">{historyMsg}</p>}
-                    {!historyMsg && historyRows.length === 0 && (
-                      <p className="hint">还没有同步记录（完成一轮后出现）</p>
-                    )}
-                    {historyRows.map((h, i) => (
-                      <p className="mono" key={`${h.at}-${i}`}>
-                        {new Date(h.at * 1000).toLocaleString()} · 扫描 {h.scannedFiles} · 变更{" "}
-                        {h.changedFiles} · 未变 {h.unchangedFiles} · 上传 {h.uploadedBlocks} 块{" "}
-                        {fmtBytes(h.uploadedBytes)}
-                        {h.failedCount > 0 ? ` · 失败 ${h.failedCount}` : ""}
-                      </p>
-                    ))}
-                  </div>
-                )}
-
-                {retentionTaskId === t.taskId && (
-                  <div className="progress">
-                    <div className="segment">
-                      <label>
-                        <input
-                          type="radio"
-                          checked={retentionKind === "count"}
-                          onChange={() => setRetentionKind("count")}
-                        />
-                        保留最近 N 个
-                      </label>
-                      <label>
-                        <input
-                          type="radio"
-                          checked={retentionKind === "days"}
-                          onChange={() => setRetentionKind("days")}
-                        />
-                        保留最近 N 天
-                      </label>
-                      <label>
-                        <input
-                          type="radio"
-                          checked={retentionKind === "unlimited"}
-                          onChange={() => setRetentionKind("unlimited")}
-                        />
-                        不自动清理
-                      </label>
-                    </div>
-                    {retentionKind !== "unlimited" && (
-                      <div className="row">
-                        <input
-                          value={retentionValue}
-                          onChange={(e) => setRetentionValue(e.target.value)}
-                          placeholder={retentionKind === "count" ? "30" : "7"}
-                        />
-                        <span className="hint">{retentionKind === "count" ? "个快照" : "天"}</span>
-                      </div>
-                    )}
-                    <p className="hint">
-                      当前：{retentionLabel(t.retention)}；当前快照永不淘汰；清理为两阶段（标记后 24h 再删）
-                    </p>
-                    <div className="row">
-                      <button className="btn sm primary" onClick={() => void saveRetention(t)}>
-                        保存
-                      </button>
-                      {retentionMsg && <span className="hint">{retentionMsg}</span>}
-                    </div>
-                  </div>
-                )}
-
-                {editTaskId === t.taskId && (
-                  <div className="panel">
-                    <h3>编辑任务</h3>
-                    <div className="field">
-                      <label>任务名称</label>
-                      <input value={editName} onChange={(e) => setEditName(e.target.value)} />
-                    </div>
-                    <div className="field">
-                      <label>源目录</label>
-                      <div className="row">
-                        <input
-                          value={editSource}
-                          onChange={(e) => setEditSource(e.target.value)}
-                          placeholder="/path/to/source"
-                        />
-                        <button className="btn sm" onClick={() => void pickEditSource()}>
-                          选择…
-                        </button>
-                      </div>
-                    </div>
-                    <div className="field">
-                      <label>排除规则</label>
-                      <textarea
-                        rows={3}
-                        value={editExcludes}
-                        onChange={(e) => setEditExcludes(e.target.value)}
-                      />
-                      <span className="hint">每行一条 glob，如 node_modules/</span>
-                    </div>
-                    <p className="hint">
-                      目的地与加密开关不可改：变更目的地等价于重新全量上传，切换加密等价于新建任务。
-                    </p>
-                    <div className="panel-actions">
-                      <button className="btn primary sm" disabled={editBusy} onClick={() => void saveEdit(t)}>
-                        {editBusy ? "保存中…" : "保存"}
-                      </button>
-                      <button className="btn sm" onClick={() => setEditTaskId(null)}>关闭</button>
-                    </div>
-                    {editMsg && <p className="note">{editMsg}</p>}
-                  </div>
-                )}
-
-                {forceDeleteId === t.taskId && (
-                  <div className="banner">
-                    该任务处于「同步中」状态无法直接删除。
-                    <button className="btn sm danger" onClick={() => void deleteTask(t, true)}>
-                      强制删除
-                    </button>
-                  </div>
-                )}
-
-                {restoreTaskId === t.taskId && (
-                  <div className="panel">
-                    <h3>恢复到本地目录</h3>
-                    {t.encryption && (
-                      <>
-                        <div className="row">
-                          <input
-                            type="password"
-                            value={restorePassword}
-                            onChange={(e) => setRestorePassword(e.target.value)}
-                            placeholder={t.passwordInKeychain ? "口令已存 Keychain，可留空" : "输入任务口令"}
-                          />
-                          <button className="btn sm" onClick={() => void loadSnapshotsWithPassword(t)}>
-                            解锁并刷新
-                          </button>
-                        </div>
-                        <div className="row">
-                          <input
-                            value={restoreKeyfile}
-                            onChange={(e) => setRestoreKeyfile(e.target.value)}
-                            placeholder="或密钥文件路径"
-                          />
-                        </div>
-                      </>
-                    )}
-                    {snapshots.length > 0 ? (
-                      <div className="field">
-                        <label>快照（最新在前）</label>
-                        <select
-                          value={selectedSnap}
-                          onChange={(e) => {
-                            setSelectedSnap(e.target.value);
-                            setDeletedFiles([]);
-                            setDeletedMsg("");
-                          }}
-                        >
-                          {snapshots.map((s) => (
-                            <option key={s.objName} value={s.objName}>
-                              {new Date(s.createdAt * 1000).toLocaleString()} · {s.fileCount} 个文件
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ) : (
-                      <p className="note">尚无可列快照{t.encryption ? "（或需解锁）" : ""}</p>
-                    )}
-                    <div className="row">
-                      <input
-                        value={restoreTarget}
-                        onChange={(e) => setRestoreTarget(e.target.value)}
-                        placeholder="恢复目标目录（须为空目录）"
-                      />
-                      <button className="btn sm" onClick={() => void pickRestoreTarget()}>
-                        选择…
-                      </button>
-                    </div>
-                    <div className="row">
-                      <input
-                        value={restorePathPrefix}
-                        onChange={(e) => setRestorePathPrefix(e.target.value)}
-                        placeholder="只恢复某个子目录或单个文件（可选，留空 = 全部）"
-                      />
-                    </div>
-                    <div className="row">
-                      <button className="btn sm" onClick={() => void loadDeleted(t)}>
-                        查看该快照中被删除的文件
-                      </button>
-                    </div>
-                    {deletedMsg && <p className="note">{deletedMsg}</p>}
-                    {deletedFiles.length > 0 && (
-                      <div>
-                        <p className="note">
-                          该快照中存在、当前版本已删除（{deletedFiles.length}）：恢复到上面填的目标目录
-                        </p>
-                        {deletedFiles.map((f) => (
-                          <div className="row" key={f.path}>
-                            <span className="mono">{f.path}</span>
-                            <span className="hint">{fmtBytes(f.size)}</span>
-                            <button
-                              className="btn sm"
-                              disabled={rt?.running}
-                              onClick={() => void runRestore(t, f.path)}
-                            >
-                              恢复此文件
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={allowOverwrite}
-                        onChange={(e) => setAllowOverwrite(e.target.checked)}
-                      />
-                      允许写入非空目录（同名文件将被覆盖）
-                    </label>
-                    <div className="panel-actions">
-                      <button className="btn primary sm" disabled={rt?.running} onClick={() => void runRestore(t)}>
-                        开始恢复
-                      </button>
-                      <button className="btn sm" onClick={() => setRestoreTaskId(null)}>
-                        关闭
-                      </button>
-                    </div>
-                    {restoreMsg && <p className="note">{restoreMsg}</p>}
-                  </div>
-                )}
-
-                {keysPanel === t.taskId && (
-                  <div className="panel">
-                    <h3>密钥管理</h3>
-                    {keysInfo && (
-                      <p className="note">
-                        凭据状态：{keysInfo.hasPassword ? "已配置口令" : "无口令"}
-                        {keysInfo.hasKeyfile ? " · 已配置密钥文件" : ""}
-                        {keysInfo.passwordInKeychain ? " · 口令已存 Keychain" : ""}
-                      </p>
-                    )}
-                    <p className="danger">
-                      口令与密钥文件是恢复数据的唯一凭据。两者全部丢失（或文件损坏）后，数据将
-                      <strong>永久无法恢复</strong>——EverSync 不托管任何副本。
-                    </p>
-                    <fieldset>
-                      <legend>变更口令</legend>
-                      <div className="row">
-                        <input
-                          type="password"
-                          value={oldPw}
-                          onChange={(e) => setOldPw(e.target.value)}
-                          placeholder="当前口令（已存 Keychain 可留空）"
-                        />
-                        <input
-                          type="password"
-                          value={newPw}
-                          onChange={(e) => setNewPw(e.target.value)}
-                          placeholder="新口令（至少 8 字符）"
-                        />
-                        <input
-                          type="password"
-                          value={newPw2}
-                          onChange={(e) => setNewPw2(e.target.value)}
-                          placeholder="确认新口令"
-                        />
-                        <button className="btn sm" onClick={() => void submitChangePassword(t)}>
-                          变更
-                        </button>
-                      </div>
-                    </fieldset>
-                    <fieldset>
-                      <legend>密钥文件</legend>
-                      <p className="note">
-                        生成新的密钥文件并保存到安全位置（如密码管理器附件、加密 U 盘）。重新生成会使旧文件作废。
-                      </p>
-                      <div className="row">
-                        <input
-                          type="password"
-                          value={kfPw}
-                          onChange={(e) => setKfPw(e.target.value)}
-                          placeholder="当前口令（已存 Keychain 可留空）"
-                        />
-                        <button className="btn sm" onClick={() => void generateKeyfile(t)}>
-                          生成密钥文件…
-                        </button>
-                      </div>
-                    </fieldset>
-                    {keysMsg && <p className="note">{keysMsg}</p>}
-                    <div className="panel-actions">
-                      <button className="btn sm" onClick={() => setKeysPanel(null)}>关闭</button>
-                    </div>
-                  </div>
-                )}
-
-                {passwordPrompt === t.taskId && (
-                  <div className="panel">
-                    <h3>解锁并同步</h3>
-                    <div className="row">
-                      <input
-                        type="password"
-                        value={promptPassword}
-                        onChange={(e) => setPromptPassword(e.target.value)}
-                        placeholder="任务口令（已存 Keychain 可留空）"
-                      />
-                      <input
-                        value={promptKeyfile}
-                        onChange={(e) => setPromptKeyfile(e.target.value)}
-                        placeholder="或密钥文件路径"
-                      />
-                      <button className="btn sm" onClick={() => void pickKeyfileForPrompt()}>
-                        选择…
-                      </button>
-                    </div>
-                    <div className="panel-actions">
-                      <button
-                        className="btn primary sm"
+                  <div className="entry-actions">
+                    {state === "locked" && (
+                      <Button
+                        variant="primary"
+                        size="sm"
                         onClick={() => {
-                          startSync(t, promptPassword, promptKeyfile);
-                          setPasswordPrompt(null);
-                          setPromptKeyfile("");
+                          setPasswordPrompt(t.taskId);
+                          setPromptPassword("");
                         }}
                       >
                         解锁并同步
-                      </button>
-                      <button className="btn sm" onClick={() => setPasswordPrompt(null)}>取消</button>
-                    </div>
+                      </Button>
+                    )}
+                    {state === "syncing" && (
+                      <Button variant="primary" size="sm" disabled>同步中…</Button>
+                    )}
+                    {state === "not_started" && (
+                      <Button variant="primary" size="sm" onClick={() => void onStartSync(t)}>启动同步</Button>
+                    )}
+                    {state === "paused" && (
+                      <Button variant="primary" size="sm" onClick={() => void togglePaused(t)}>恢复运行</Button>
+                    )}
+                    {(state === "done" || state === "error") && (
+                      <Button variant="primary" size="sm" onClick={() => onSyncClick(t)}>立即同步</Button>
+                    )}
+                    <Button size="sm" disabled={rt?.running} onClick={() => void openRestore(t)}>恢复</Button>
+                    {rt?.running && (
+                      <Button size="sm" variant="danger" onClick={() => void cancelTask(t)}>取消</Button>
+                    )}
+                    <Button
+                      size="sm"
+                      aria-expanded={menuTaskId === t.taskId}
+                      aria-controls={`more-menu-${t.taskId}`}
+                      onClick={() => setMenuTaskId(menuTaskId === t.taskId ? null : t.taskId)}
+                    >
+                      更多
+                    </Button>
+                    <SwitchRow className="auto-sync" checked={t.autoSync} onChange={() => void toggleAutoSync(t)}>
+                      自动同步
+                    </SwitchRow>
                   </div>
-                )}
-              </section>
-            );
-          })}
-        </div>
-      )}
+
+                  {menuTaskId === t.taskId && (
+                    <div
+                      className="more-menu"
+                      id={`more-menu-${t.taskId}`}
+                      role="group"
+                      aria-label="更多操作"
+                      onClick={() => setMenuTaskId(null)}
+                    >
+                        <Button size="sm" disabled={rt?.running} onClick={() => void runGc(t)}>
+                          清理旧快照
+                        </Button>
+                        <Button size="sm" onClick={() => void toggleHistory(t)}>
+                          {historyTaskId === t.taskId ? "收起同步历史" : "同步历史"}
+                        </Button>
+                        <Button size="sm" onClick={() => openRetention(t)}>
+                          {retentionTaskId === t.taskId ? "收起保留策略" : "保留策略"}
+                        </Button>
+                        <Button size="sm" onClick={() => openEdit(t)}>
+                          {editTaskId === t.taskId ? "收起编辑" : "编辑任务"}
+                        </Button>
+                        {t.encryption && (
+                          <Button size="sm" onClick={() => void openKeysPanel(t)}>密钥管理</Button>
+                        )}
+                        {!["paused", "not_started", "locked"].includes(state) && (
+                          <Button size="sm" disabled={rt?.running} onClick={() => void togglePaused(t)}>
+                            暂停
+                          </Button>
+                        )}
+                        <Button size="sm" variant="danger" onClick={() => void deleteTask(t)}>删除任务</Button>
+                    </div>
+                  )}
+
+                  {historyTaskId === t.taskId && (
+                    <section className="panel" aria-label="同步历史">
+                      <h3>同步历史</h3>
+                      {historyMsg && <p className="note">{historyMsg}</p>}
+                      {!historyMsg && historyRows.length === 0 && (
+                        <p className="note">还没有记录；完成一轮同步后这里会出现行条目。</p>
+                      )}
+                      {historyRows.length > 0 && (
+                        <div className="table-wrap">
+                          <table className="ledger-table">
+                            <thead>
+                              <tr>
+                                <th>时间</th>
+                                <th className="num">扫描</th>
+                                <th className="num">变更</th>
+                                <th className="num">未变</th>
+                                <th className="num">上传块</th>
+                                <th className="num">上传量</th>
+                                <th className="num">失败</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {historyRows.map((h, i) => (
+                                <tr key={`${h.at}-${i}`}>
+                                  <td className="mono">{fmtDateTime(h.at)}</td>
+                                  <td className="num">{h.scannedFiles}</td>
+                                  <td className="num">{h.changedFiles}</td>
+                                  <td className="num">{h.unchangedFiles}</td>
+                                  <td className="num">{h.uploadedBlocks}</td>
+                                  <td className="num">{fmtBytes(h.uploadedBytes)}</td>
+                                  <td className={h.failedCount > 0 ? "num err" : "num"}>{h.failedCount}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  {retentionTaskId === t.taskId && (
+                    <section className="panel" aria-label="保留策略">
+                      <h3>保留策略</h3>
+                      <Segment
+                        label="保留策略"
+                        value={retentionKind}
+                        onChange={(v) => setRetentionKind(v)}
+                        options={[
+                          { value: "count", label: "按数量" },
+                          { value: "days", label: "按天数" },
+                          { value: "unlimited", label: "不清理" },
+                        ]}
+                      />
+                      {retentionKind !== "unlimited" && (
+                        <div className="row">
+                          <label className="field-label" htmlFor={`retention-value-${t.taskId}`}>
+                            {retentionKind === "count" ? "保留快照数" : "保留天数"}
+                          </label>
+                          <input
+                            id={`retention-value-${t.taskId}`}
+                            value={retentionValue}
+                            onChange={(e) => setRetentionValue(e.target.value)}
+                            placeholder={retentionKind === "count" ? "30" : "7"}
+                            inputMode="numeric"
+                            autoComplete="off"
+                          />
+                        </div>
+                      )}
+                      <p className="note">
+                        当前：{retentionLabel(t.retention)}。当前版本指向的快照永不淘汰；清理分两阶段，标记 24 小时后才删除。
+                      </p>
+                      <div className="panel-actions">
+                        <Button size="sm" variant="primary" onClick={() => void saveRetention(t)}>保存策略</Button>
+                        {retentionMsg && <span className="note">{retentionMsg}</span>}
+                      </div>
+                    </section>
+                  )}
+
+                  {editTaskId === t.taskId && (
+                    <section className="panel" aria-label="编辑任务">
+                      <h3>编辑任务</h3>
+                      <Field id={`edit-name-${t.taskId}`} label="任务名称">
+                        <input
+                          id={`edit-name-${t.taskId}`}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          autoComplete="off"
+                        />
+                      </Field>
+                      <Field id={`edit-source-${t.taskId}`} label="源目录">
+                        <div className="row">
+                          <input
+                            id={`edit-source-${t.taskId}`}
+                            value={editSource}
+                            onChange={(e) => setEditSource(e.target.value)}
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <Button size="sm" onClick={() => void pickEditSource()}>选择…</Button>
+                        </div>
+                      </Field>
+                      <Field id={`edit-excludes-${t.taskId}`} label="排除规则" hint="每行一条 glob，例如 node_modules/。">
+                        <textarea
+                          id={`edit-excludes-${t.taskId}`}
+                          rows={3}
+                          value={editExcludes}
+                          onChange={(e) => setEditExcludes(e.target.value)}
+                          spellCheck={false}
+                        />
+                      </Field>
+                      <p className="note">目的地与加密开关不可更改：换目的地等于全量重传，切加密等于新建任务。</p>
+                      <div className="panel-actions">
+                        <Button size="sm" variant="primary" disabled={editBusy} onClick={() => void saveEdit(t)}>
+                          {editBusy ? "保存中…" : "保存"}
+                        </Button>
+                        <Button size="sm" onClick={() => setEditTaskId(null)}>关闭</Button>
+                      </div>
+                      {editMsg && <p className="note">{editMsg}</p>}
+                    </section>
+                  )}
+
+                  {forceDeleteId === t.taskId && (
+                    <Banner tone="alert">
+                      该任务仍在同步，暂时不能删除；本轮结束后再删，或强制删除（正在进行的写入会持续到本轮结束）。
+                      <Button size="sm" variant="danger" onClick={() => void deleteTask(t, true)}>
+                        强制删除
+                      </Button>
+                    </Banner>
+                  )}
+
+                  {restoreTaskId === t.taskId && (
+                    <section className="panel" aria-label="恢复">
+                      <h3>恢复到本地目录</h3>
+                      {t.encryption && (
+                        <>
+                          <div className="row">
+                            <input
+                              id={`restore-pw-${t.taskId}`}
+                              type="password"
+                              autoComplete="off"
+                              value={restorePassword}
+                              onChange={(e) => setRestorePassword(e.target.value)}
+                              placeholder={t.passwordInKeychain ? "口令已存钥匙串，可留空…" : "输入任务口令…"}
+                              aria-label="恢复口令"
+                            />
+                            <Button size="sm" onClick={() => void loadSnapshotsWithPassword(t)}>解锁并刷新</Button>
+                          </div>
+                          <div className="row">
+                            <input
+                              value={restoreKeyfile}
+                              onChange={(e) => setRestoreKeyfile(e.target.value)}
+                              placeholder="或密钥文件路径…"
+                              aria-label="密钥文件路径"
+                              autoComplete="off"
+                              spellCheck={false}
+                            />
+                          </div>
+                        </>
+                      )}
+                      {snapshots.length > 0 ? (
+                        <Field id={`restore-snap-${t.taskId}`} label="快照（最新在前）">
+                          <select
+                            id={`restore-snap-${t.taskId}`}
+                            value={selectedSnap}
+                            onChange={(e) => {
+                              setSelectedSnap(e.target.value);
+                              setDeletedFiles([]);
+                              setDeletedMsg("");
+                            }}
+                          >
+                            {snapshots.map((s) => (
+                              <option key={s.objName} value={s.objName}>
+                                {fmtDateTime(s.createdAt)}，{s.fileCount} 个文件
+                              </option>
+                            ))}
+                          </select>
+                        </Field>
+                      ) : (
+                        <p className="note">
+                          还没有可列出的快照{t.encryption ? "；输入口令解锁后刷新。" : "。"}
+                        </p>
+                      )}
+                      <Field
+                        id={`restore-target-${t.taskId}`}
+                        label="目标目录"
+                        hint="目标须为空目录；勾选允许覆盖后才能写入非空目录。"
+                      >
+                        <div className="row">
+                          <input
+                            id={`restore-target-${t.taskId}`}
+                            value={restoreTarget}
+                            onChange={(e) => setRestoreTarget(e.target.value)}
+                            placeholder="/Users/…/Restored"
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <Button size="sm" onClick={() => void pickRestoreTarget()}>选择…</Button>
+                        </div>
+                      </Field>
+                      <Field
+                        id={`restore-prefix-${t.taskId}`}
+                        label="只恢复子目录或单文件（可选）"
+                        hint="留空恢复整个快照；以 / 结尾表示子目录。"
+                      >
+                        <input
+                          id={`restore-prefix-${t.taskId}`}
+                          value={restorePathPrefix}
+                          onChange={(e) => setRestorePathPrefix(e.target.value)}
+                          placeholder="例如 docs/ 或 docs/readme.md"
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                      </Field>
+                      <div className="panel-actions">
+                        <Button size="sm" onClick={() => void loadDeleted(t)}>查看该快照中被删除的文件</Button>
+                      </div>
+                      {deletedMsg && <p className="note">{deletedMsg}</p>}
+                      {deletedFiles.length > 0 && (
+                        <div className="table-wrap">
+                          <table className="ledger-table">
+                            <thead>
+                              <tr>
+                                <th>已删除文件</th>
+                                <th className="num">大小</th>
+                                <th />
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {deletedFiles.map((f) => (
+                                <tr key={f.path}>
+                                  <td className="mono">{f.path}</td>
+                                  <td className="num">{fmtBytes(f.size)}</td>
+                                  <td className="num">
+                                    <Button size="sm" disabled={rt?.running} onClick={() => void runRestore(t, f.path)}>
+                                      恢复此文件
+                                    </Button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      <SwitchRow checked={allowOverwrite} onChange={setAllowOverwrite}>
+                        允许写入非空目录（同名文件会被覆盖）
+                      </SwitchRow>
+                      <div className="panel-actions">
+                        <Button size="sm" variant="primary" disabled={rt?.running} onClick={() => void runRestore(t)}>
+                          开始恢复
+                        </Button>
+                        <Button size="sm" onClick={() => setRestoreTaskId(null)}>关闭</Button>
+                      </div>
+                      {restoreMsg && <p className="note">{restoreMsg}</p>}
+                    </section>
+                  )}
+
+                  {keysPanel === t.taskId && (
+                    <section className="panel" aria-label="密钥管理">
+                      <h3>密钥管理</h3>
+                      {keysInfo && (
+                        <p className="note">
+                          凭据状态：{keysInfo.hasPassword ? "已配置口令" : "无口令"}
+                          {keysInfo.hasKeyfile ? "，已配置密钥文件" : ""}
+                          {keysInfo.passwordInKeychain ? "，口令已存钥匙串" : ""}。
+                        </p>
+                      )}
+                      <p className="warn-note">
+                        口令与密钥文件是恢复数据的唯一凭据。两者全部丢失或文件损坏后，数据将
+                        <strong>永久无法恢复</strong>——EverSync 不托管任何副本。
+                      </p>
+                      <section className="sub-section" aria-labelledby={`keys-pw-${t.taskId}`}>
+                        <h4 id={`keys-pw-${t.taskId}`}>变更口令</h4>
+                        <div className="row">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={oldPw}
+                            onChange={(e) => setOldPw(e.target.value)}
+                            placeholder="当前口令…"
+                            aria-label="当前口令"
+                          />
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            value={newPw}
+                            onChange={(e) => setNewPw(e.target.value)}
+                            placeholder="新口令（至少 8 个字符）…"
+                            aria-label="新口令"
+                          />
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            value={newPw2}
+                            onChange={(e) => setNewPw2(e.target.value)}
+                            placeholder="再输一次新口令…"
+                            aria-label="确认新口令"
+                          />
+                          <Button size="sm" onClick={() => void submitChangePassword(t)}>变更口令</Button>
+                        </div>
+                      </section>
+                      <section className="sub-section" aria-labelledby={`keys-kf-${t.taskId}`}>
+                        <h4 id={`keys-kf-${t.taskId}`}>密钥文件</h4>
+                        <p className="note">
+                          生成新的密钥文件并保存到安全位置（密码管理器附件、加密 U 盘）。重新生成会使旧文件作废。
+                        </p>
+                        <div className="row">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={kfPw}
+                            onChange={(e) => setKfPw(e.target.value)}
+                            placeholder="当前口令（已存钥匙串可留空）…"
+                            aria-label="当前口令"
+                          />
+                          <Button size="sm" onClick={() => void generateKeyfile(t)}>生成密钥文件…</Button>
+                        </div>
+                      </section>
+                      {keysMsg && <p className="note">{keysMsg}</p>}
+                      <div className="panel-actions">
+                        <Button size="sm" onClick={() => setKeysPanel(null)}>关闭</Button>
+                      </div>
+                    </section>
+                  )}
+
+                  {passwordPrompt === t.taskId && (
+                    <section className="panel" aria-label="解锁并同步">
+                      <h3>解锁并同步</h3>
+                      <div className="row">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={promptPassword}
+                          onChange={(e) => setPromptPassword(e.target.value)}
+                          placeholder="任务口令（已存钥匙串可留空）…"
+                          aria-label="任务口令"
+                        />
+                        <input
+                          value={promptKeyfile}
+                          onChange={(e) => setPromptKeyfile(e.target.value)}
+                          placeholder="或密钥文件路径…"
+                          aria-label="密钥文件路径"
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                        <Button size="sm" onClick={() => void pickKeyfileForPrompt()}>选择…</Button>
+                      </div>
+                      <div className="panel-actions">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => {
+                            startSync(t, promptPassword, promptKeyfile);
+                            setPasswordPrompt(null);
+                            setPromptKeyfile("");
+                          }}
+                        >
+                          解锁并同步
+                        </Button>
+                        <Button size="sm" onClick={() => setPasswordPrompt(null)}>取消</Button>
+                      </div>
+                    </section>
+                  )}
+
+                  {t.destination.kind === "local" && (
+                    <p className="footnote">
+                      本地目的地的上传由云客户端自行完成；跨机恢复前，先确认客户端已同步完成。
+                    </p>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </main>
     </div>
   );
 }

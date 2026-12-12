@@ -9,7 +9,7 @@ function showFatal(message: string) {
   if (root && root.childElementCount === 0) {
     const pre = document.createElement("pre");
     pre.style.padding = "24px";
-    pre.style.color = "#c0362c";
+    pre.style.color = "var(--err, #a73d2e)";
     pre.style.whiteSpace = "pre-wrap";
     pre.textContent = `EverSync 界面加载失败：\n${message}`;
     root.appendChild(pre);
@@ -32,7 +32,7 @@ class ErrorBoundary extends React.Component<
   render() {
     if (this.state.error) {
       return (
-        <pre style={{ padding: 24, color: "#c0362c", whiteSpace: "pre-wrap", fontSize: 12 }}>
+        <pre style={{ padding: 24, color: "var(--err, #a73d2e)", whiteSpace: "pre-wrap", fontSize: 12 }}>
           {`EverSync 界面渲染错误：\n${this.state.error.message}\n\n${this.state.error.stack ?? ""}`}
         </pre>
       );
