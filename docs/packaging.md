@@ -110,6 +110,30 @@ xcrun stapler staple "$APP"
 ## 5. 说明
 
 - 最低系统版本 macOS 13（`src/.cargo/config.toml` 与 `bundle.macOS.minimumSystemVersion` 一致）。
-- 当前 CI 未接入；如需自动化，建议 GitHub Actions macOS runner + 证书 Secrets（T-12）。
+- CI 已接入 GitHub Actions（见第 6 节）：main 推送自动打包并更新预发布 `latest-main`，`v*` 标签自动发布正式 Release；签名公证仍待证书 Secrets。
 - 未签名产物仅用于本地验证，不得对外分发。
 - bundle identifier 为 `com.eversync.app`，Tauri 构建会警告其以 `.app` 结尾（与 macOS 包扩展名冲突）。修改 identifier 会改变应用数据目录（`~/Library/Application Support/<identifier>`）与 Keychain item 归属，现有任务会「消失」—— 需同时提供数据迁移，故当前不改。
+
+## 6. CI 发布（GitHub Actions）
+
+工作流：`.github/workflows/macos.yml`。
+
+| 事件 | 行为 |
+| --- | --- |
+| push `main` | 测试 → universal 打包 → 更新预发布 `latest-main`（固定资产名 `EverSync_main_universal.dmg`） |
+| push `v*` 标签 | 测试 → universal 打包 → 发布正式 Release（资产 `EverSync_<tag>_universal.dmg` + `SHA256SUMS.txt`） |
+| Pull Request | 仅测试（前端构建 + core/app 测试 + 全量构建） |
+| 手动 workflow_dispatch | 仅测试，不发布 |
+
+- Runner：`macos-15`（arm64）交叉编译 `x86_64-apple-darwin`；发布作业在 `ubuntu-latest` 执行（下载产物 + 创建 Release）。
+- dmg 用 `hdiutil` 生成与校验（CI 无 Finder 自动化权限，不走 Tauri 内建 dmg）；可执行名从 `Info.plist` 的 `CFBundleExecutable` 读取。
+- 测试范围：`cargo test -p eversync-core -p eversync-app`（platform 的 Keychain 用例依赖本机登录钥匙串，无头 CI 上不稳定，跳过；本地可跑全量）。
+- 发版流程：改版本号（`src/app/tauri.conf.json` 的 `version` 与相关 Cargo 版本）→ 提交推送 → 打标签并推送：
+
+  ```bash
+  git tag vX.Y.Z
+  git push origin vX.Y.Z     # Codeup 镜像同样推送标签
+  ```
+
+- 签名与公证接入（待 Apple 凭证）：在仓库 Secrets 配置证书与公证凭据，并在 bundle 步骤传入 `APPLE_SIGNING_IDENTITY` 等环境变量（字段见第 3 节）。当前未配置，产物为未签名包。
+- 已知限制：macOS arm64 runner 可能排队；未签名产物需在「系统设置 → 隐私与安全性」中放行。
