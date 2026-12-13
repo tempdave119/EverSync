@@ -87,8 +87,11 @@ jobs:
         run: ui/node_modules/.bin/tauri build --target universal-apple-darwin --bundles app
 
       # dmg 阶段不用 tauri 内建打包：CI 无 Finder 自动化权限，按 docs/packaging.md 走 hdiutil
+      # 可执行名从 Info.plist 读取（crate 名为 eversync-app，不能写死 EverSync）
       - name: 生成 dmg 与校验和
+        shell: bash
         run: |
+          set -euo pipefail
           APP="src/target/universal-apple-darwin/release/bundle/macos/EverSync.app"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             SUFFIX="$GITHUB_REF_NAME"
@@ -96,10 +99,15 @@ jobs:
             SUFFIX="main-${GITHUB_SHA::7}"
           fi
           OUT="EverSync_${SUFFIX}_universal.dmg"
+          EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Contents/Info.plist")
+          echo "== hdiutil create"
           hdiutil create -volname EverSync -srcfolder "$APP" -ov -format UDZO "$OUT"
+          echo "== hdiutil verify"
           hdiutil verify "$OUT"
-          shasum -a 256 "$OUT" > SHA256SUMS.txt
-          lipo -archs "$APP/Contents/MacOS/EverSync"
+          echo "== lipo"
+          lipo -archs "$APP/Contents/MacOS/$EXEC"
+          echo "== sha256"
+          shasum -a 256 "$OUT" | tee SHA256SUMS.txt
           ls -lh "$OUT"
 
       - uses: actions/upload-artifact@v4
