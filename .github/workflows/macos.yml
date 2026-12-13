@@ -96,7 +96,8 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             SUFFIX="$GITHUB_REF_NAME"
           else
-            SUFFIX="main-${GITHUB_SHA::7}"
+            # main 用固定文件名，避免 latest-main 每次提交都累积新资产
+            SUFFIX="main"
           fi
           OUT="EverSync_${SUFFIX}_universal.dmg"
           EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Contents/Info.plist")
