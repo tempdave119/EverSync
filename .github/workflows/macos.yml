@@ -134,7 +134,7 @@ jobs:
             EverSync ${{ github.ref_name }}（备份台账 UI）universal 安装包，同时支持 Intel 与 Apple Silicon。
 
             - 未签名、未公证：首次打开请在「系统设置 → 隐私与安全性」中允许，或右键 .app 选择「打开」。
-            - 构建：GitHub Actions（macOS 14 runner），`tauri build --target universal-apple-darwin`。
+            - 构建：GitHub Actions（macOS 15 runner，arm64 交叉编译 x86_64），`tauri build --target universal-apple-darwin`。
             - 校验：下载后执行 `shasum -a 256 -c SHA256SUMS.txt`。
           files: |
             EverSync_*_universal.dmg
